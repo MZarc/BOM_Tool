@@ -2,7 +2,7 @@ import { useState, useRef, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { ChevronDown, CheckCircle2, Columns, X } from 'lucide-react';
 import { ColumnMapping } from '@/lib/bom/bom-processor';
-import * as XLSX from 'xlsx';
+import type { MergeRange } from '@/lib/bridge';
 
 // ─── Shared Types ────────────────────────────────────────────────────────────
 export interface PendingMapping {
@@ -12,7 +12,7 @@ export interface PendingMapping {
   mapping: ColumnMapping;
   availableColumns: string[];
   filename: string;
-  merges: XLSX.Range[];
+  merges: MergeRange[];
   buffer: ArrayBuffer;
   sheetName?: string;
 }

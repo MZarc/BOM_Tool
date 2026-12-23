@@ -1,13 +1,14 @@
 import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
-import * as XLSX from 'xlsx';
+import { invoke } from '@tauri-apps/api/core';
 import { 
   CheckCircle2, AlertCircle, 
   ArrowRightLeft, MapPin, Search, Trash2, X, Info, ShieldCheck, Database
 } from 'lucide-react';
 import { AnimatePresence } from 'framer-motion';
 
-import { PnPParser, PnPRow } from '@/lib/bom/pnp-parser';
-import { BOMProcessor, BOMRow, ColumnMapping } from '@/lib/bom/bom-processor';
+import { PnPRow } from '@/lib/bom/pnp-parser';
+import { BOMRow, ColumnMapping } from '@/lib/bom/bom-processor';
+import { loadWorkbook, hydrateRows, dehydrateRows, type RustBOMRow } from '@/lib/bridge';
 import { UploadZone, SheetPicker, SheetPickerState } from './bom-dashboard';
 import { ColumnMapDialog, PendingMapping } from './ui/MappingDialogs';
 import { FilterDropdown } from './ui/FilterDropdown';
@@ -35,6 +36,7 @@ interface PnPValidatorProps {
   hasValidated: boolean;
   setHasValidated: (v: boolean) => void;
   onSearch?: () => void;
+  onError?: (title: string, message: string) => void;
   jumpTarget?: { rowIdx: number; timestamp: number } | null;
   initialScroll?: number;
   onScrollChange?: (top: number) => void;
@@ -44,7 +46,7 @@ export function PnPValidator({
   pnpFile, setPnpFile,
   bomFile, setBomFile,
   hasValidated, setHasValidated,
-  onSearch, jumpTarget,
+  onSearch, onError, jumpTarget,
   initialScroll, onScrollChange
 }: PnPValidatorProps) {
   
@@ -85,39 +87,36 @@ export function PnPValidator({
     if (!file) return;
 
     try {
-      if (file.name.toLowerCase().endsWith('.txt') || file.name.toLowerCase().endsWith('.csv')) {
+      const lower = file.name.toLowerCase();
+      if (lower.endsWith('.txt') || lower.endsWith('.csv')) {
         const text = await file.text();
-        const rows = PnPParser.parseAltium(text);
+        const rows = await invoke<PnPRow[]>('pnp_parse_text', { text });
         setPnpFile({ filename: file.name, rows });
         setHasValidated(false);
       } else {
         const buffer = await file.arrayBuffer();
-        const wb = XLSX.read(new Uint8Array(buffer), { type: 'array' });
-        const sheetNames = wb.SheetNames;
+        const { sheetNames, parse } = await loadWorkbook(file, buffer);
 
-        const processSheet = (name: string) => {
-          const ws = wb.Sheets[name];
-          const sheetData = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' }) as unknown[][];
-          const headerIdx = BOMProcessor.findHeaderRow(sheetData);
-          const headers = BOMProcessor.buildHeaders(sheetData[headerIdx] || []);
-          const initialMapping = BOMProcessor.autoMapHeaders(headers);
-          const rawData = XLSX.utils.sheet_to_json(ws, { range: headerIdx, defval: '' }) as Record<string, unknown>[];
-          
+        const processSheet = async (name: string) => {
+          // Rust engine: header detection + mapping + row objects keyed by
+          // sanitized headers (fixes the old __EMPTY key mismatch on remap)
+          const result = await parse(name);
+
           const pendingData: PendingMapping = {
-            rawData,
-            rawAOA: sheetData,
-            headerRowIdx: headerIdx,
-            mapping: initialMapping,
-            availableColumns: headers,
+            rawData: result.rawData,
+            rawAOA: result.rawAOA,
+            headerRowIdx: result.headerRowIdx,
+            mapping: result.columnMapping,
+            availableColumns: result.availableColumns,
             filename: file.name,
-            merges: ws['!merges'] || [],
+            merges: result.merges,
             buffer: buffer,
-            sheetName: name
+            sheetName: result.sheetName
           };
 
           // If we found designators, we can auto-apply!
-          if (initialMapping.designators) {
-            applyPnpMapping(pendingData, initialMapping);
+          if (result.columnMapping.designators) {
+            applyPnpMapping(pendingData, result.columnMapping);
           } else {
             setPnpPending(pendingData);
           }
@@ -129,33 +128,43 @@ export function PnPValidator({
             filename: file.name,
             workbookBinary: '',
             onSheetSelected: (name) => {
-              processSheet(name);
+              void processSheet(name);
               setSheetPicker(null);
             }
           });
         } else if (sheetNames.length === 1) {
-          processSheet(sheetNames[0]);
+          await processSheet(sheetNames[0]);
         }
       }
     } catch (err) {
       console.error("PnP Upload Error:", err);
+      onError?.('PnP Upload Failed', err instanceof Error ? err.message : String(err));
     }
   };
 
-  const applyBomMapping = (data: PendingMapping, m: ColumnMapping) => {
-    const res = BOMProcessor.applyMapping(data.rawData, m, data.headerRowIdx);
-    setBomFile({ 
-      filename: data.filename, 
-      rows: res, 
-      source: { ...data, mapping: m } 
-    });
-    setHasValidated(false);
-    setBomPending(null);
+  const applyBomMapping = async (data: PendingMapping, m: ColumnMapping) => {
+    try {
+      const res = hydrateRows(await invoke<RustBOMRow[]>('bom_apply_mapping', {
+        rawData: data.rawData,
+        mapping: m,
+        headerRowIdx: data.headerRowIdx,
+      }));
+      setBomFile({ 
+        filename: data.filename, 
+        rows: res, 
+        source: { ...data, mapping: m } 
+      });
+      setHasValidated(false);
+      setBomPending(null);
+    } catch (err) {
+      console.error('BOM mapping failed:', err);
+      onError?.('Mapping Failed', err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleBomMapping = (m: ColumnMapping) => {
     if (!bomPending) return;
-    applyBomMapping(bomPending, m);
+    void applyBomMapping(bomPending, m);
   };
 
   const handleBomUpload = async (files: FileList) => {
@@ -164,32 +173,26 @@ export function PnPValidator({
 
     try {
       const buffer = await file.arrayBuffer();
-      const wb = XLSX.read(new Uint8Array(buffer), { type: 'array' });
-      const sheetNames = wb.SheetNames;
+      const { sheetNames, parse } = await loadWorkbook(file, buffer);
 
-      const processSheet = (name: string) => {
-        const ws = wb.Sheets[name];
-        const sheetData = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' }) as unknown[][];
-        const headerIdx = BOMProcessor.findHeaderRow(sheetData);
-        const headers = BOMProcessor.buildHeaders(sheetData[headerIdx] || []);
-        const initialMapping = BOMProcessor.autoMapHeaders(headers);
-        const rawData = XLSX.utils.sheet_to_json(ws, { range: headerIdx, defval: '' }) as Record<string, unknown>[];
+      const processSheet = async (name: string) => {
+        const result = await parse(name);
 
         const pendingData: PendingMapping = {
-          rawData,
-          rawAOA: sheetData,
-          headerRowIdx: headerIdx,
-          mapping: initialMapping,
-          availableColumns: headers,
+          rawData: result.rawData,
+          rawAOA: result.rawAOA,
+          headerRowIdx: result.headerRowIdx,
+          mapping: result.columnMapping,
+          availableColumns: result.availableColumns,
           filename: file.name,
-          merges: ws['!merges'] || [],
+          merges: result.merges,
           buffer: buffer,
-          sheetName: name
+          sheetName: result.sheetName
         };
 
         // For BOM, we need MPN, QTY, and Designators
-        if (initialMapping.mpn && initialMapping.qty && initialMapping.designators) {
-          applyBomMapping(pendingData, initialMapping);
+        if (result.columnMapping.mpn && result.columnMapping.qty && result.columnMapping.designators) {
+          void applyBomMapping(pendingData, result.columnMapping);
         } else {
           setBomPending(pendingData);
         }
@@ -201,15 +204,16 @@ export function PnPValidator({
           filename: file.name,
           workbookBinary: '',
           onSheetSelected: (name) => {
-            processSheet(name);
+            void processSheet(name);
             setSheetPicker(null);
           }
         });
       } else if (sheetNames.length === 1) {
-        processSheet(sheetNames[0]);
+        await processSheet(sheetNames[0]);
       }
     } catch (err) {
       console.error("BOM Upload Error:", err);
+      onError?.('BOM Upload Failed', err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -219,71 +223,31 @@ export function PnPValidator({
     setHasValidated(false);
   };
 
-  // --- Comparison Logic ---
-  const results = useMemo(() => {
-    if (!pnpFile || !bomFile || !hasValidated) return [];
+  // --- Comparison Logic (Rust audit engine, src-tauri/src/pnp.rs) ---
+  // Results are guarded by input identity so a stale audit can never render
+  // against freshly loaded files.
+  const [auditState, setAuditState] = useState<{ pnp: PnPFileData<PnPRow> | null; bom: PnPFileData<BOMRow> | null; results: ValidationResult[] } | null>(null);
 
-    const statsMap = new Map<string, ValidationResult>();
-
-    // 1. Index BOM by Designator
-    const bomMap = new Map<string, { desc: string; row: number }>();
-    bomFile.rows.forEach(r => {
-      r.designators.forEach(d => {
-        bomMap.set(d.trim().toUpperCase(), { 
-          desc: r.description || '', 
-          row: r.originalRowIdx 
-        });
+  useEffect(() => {
+    if (!pnpFile || !bomFile || !hasValidated) return;
+    let cancelled = false;
+    const pnp = pnpFile;
+    const bom = bomFile;
+    invoke<ValidationResult[]>('pnp_audit', { pnpRows: pnp.rows, bomRows: dehydrateRows(bom.rows) })
+      .then((results) => {
+        if (!cancelled) setAuditState({ pnp, bom, results });
+      })
+      .catch((err) => {
+        console.error('PnP audit failed:', err);
+        onError?.('PnP Audit Failed', err instanceof Error ? err.message : String(err));
       });
-    });
-
-    // Check if we should skip description check (if PnP has no description mapped or all empty)
-    const pnpHasAnyDesc = pnpFile.rows.some(r => r.description && r.description.trim().length > 0);
-    const skipDescCheck = !pnpHasAnyDesc;
-
-    // 2. Scan PnP and compare to BOM
-    const processedDesignators = new Set<string>();
-    pnpFile.rows.forEach(p => {
-      const d = p.designator.trim().toUpperCase();
-      if (!d) return;
-      processedDesignators.add(d);
-      
-      const bomData = bomMap.get(d);
-      const pnpDesc = p.description || '';
-      const bomDesc = bomData?.desc || '';
-
-      let status: ValidationResult['status'] = 'not_in_bom';
-      if (bomData) {
-        if (skipDescCheck) {
-          status = 'match'; // If no description in PnP, we only care if it exists in BOM
-        } else {
-          status = pnpDesc.trim().toLowerCase() === bomDesc.trim().toLowerCase() ? 'match' : 'mismatch';
-        }
-      }
-
-      statsMap.set(d, {
-        designator: p.designator,
-        pnpDesc,
-        bomDesc,
-        status,
-        rowIdx: bomData?.row
-      });
-    });
-
-    // 3. Scan BOM for things missing in PnP
-    bomMap.forEach((data, d) => {
-      if (!processedDesignators.has(d)) {
-        statsMap.set(d, {
-          designator: d,
-          pnpDesc: '',
-          bomDesc: data.desc,
-          status: 'not_in_pnp',
-          rowIdx: data.row
-        });
-      }
-    });
-
-    return Array.from(statsMap.values()).sort((a,b) => a.designator.localeCompare(b.designator, undefined, { numeric: true }));
+    return () => { cancelled = true; };
   }, [pnpFile, bomFile, hasValidated]);
+
+  const results = useMemo(
+    () => (auditState && auditState.pnp === pnpFile && auditState.bom === bomFile && hasValidated ? auditState.results : []),
+    [auditState, pnpFile, bomFile, hasValidated]
+  );
 
   const filteredResults = useMemo(() => {
     return results.filter(r => {

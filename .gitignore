@@ -4,8 +4,11 @@ node_modules/
 
 # Build and Distribution outputs
 dist/
-dist-electron/
 release/
+src-tauri/target/
+src-tauri/gen/
+
+# Local trail cache (run `trail build` to regenerate)
 out/
 build/
 *.exe

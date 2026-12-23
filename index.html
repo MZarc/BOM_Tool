@@ -267,6 +267,21 @@
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
     <script>
+      // ── Reveal window once the DOM is parsed (Tauri) ──────────────────────
+      // The window starts hidden so there is no white flash before the splash
+      // paints (Tauri equivalent of Electron's ready-to-show). A Rust-side
+      // timer is the safety net if this never fires.
+      (function revealWindow(tries) {
+        tries = tries || 0;
+        var internals = window.__TAURI_INTERNALS__;
+        if (internals && typeof internals.invoke === 'function') {
+          internals.invoke('show_main_window');
+          return;
+        }
+        if (tries < 120) setTimeout(function () { revealWindow(tries + 1); }, 50);
+      })(0);
+    </script>
+    <script>
       // ── Splash Progress Animation ──────────────────────────────────────────
       const steps = [
         { label: 'Initializing core engine...', progress: 15 },

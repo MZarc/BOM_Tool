@@ -99,7 +99,7 @@ export function FilterDropdown({
           e.stopPropagation();
           onOpenChange(!isOpen);
         }}
-        className={`p-1.5 rounded-md transition-all duration-300 cursor-pointer ${
+        className={`p-0.5 rounded-md transition-all duration-300 cursor-pointer ${
           isFiltered 
             ? 'text-primary bg-primary/20 shadow-[0_0_15px_rgba(59,130,246,0.3)] border border-primary/30' 
             : 'text-white/30 hover:text-white hover:bg-white/10 border border-transparent'

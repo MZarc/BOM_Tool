@@ -50,12 +50,19 @@ export function ModeSearch({ onClose, dataSources, onResultClick, title }: Unive
         let matches = false;
         
         if (source === 'pnp') {
-          // Special matching for PnP Validator results
-          const r = row as PnPSearchRow;
-          const matchesDes = r.designator.toLowerCase().includes(q);
-          const matchesPnp = r.pnpDesc.toLowerCase().includes(q);
-          const matchesBom = r.bomDesc.toLowerCase().includes(q);
-          const matchesStat = r.status.toLowerCase().includes(q);
+          // Special matching for PnP rows. Bugfix: this source can carry raw
+          // placement rows (designator/description) OR audit results
+          // (pnpDesc/bomDesc/status). The old code assumed the latter shape
+          // unconditionally and threw a TypeError on any 2-char query in PnP
+          // mode, crashing the whole app.
+          const r = row as PnPSearchRow & { description?: string };
+          const pnpDesc = r.pnpDesc ?? r.description ?? '';
+          const bomDesc = r.bomDesc ?? '';
+          const status = r.status ?? '';
+          const matchesDes = (r.designator || '').toLowerCase().includes(q);
+          const matchesPnp = pnpDesc.toLowerCase().includes(q);
+          const matchesBom = bomDesc.toLowerCase().includes(q);
+          const matchesStat = status.toLowerCase().includes(q);
           matches = matchesDes || matchesPnp || matchesBom || matchesStat;
 
           if (matches) {
@@ -65,8 +72,8 @@ export function ModeSearch({ onClose, dataSources, onResultClick, title }: Unive
               filename,
               mpn: r.designator, // Use designator as MPN title for PnP
               qty: 1,
-              description: `${r.status.toUpperCase()}: ${r.pnpDesc || r.bomDesc}`,
-              designators: [r.designator],
+              description: status ? `${status.toUpperCase()}: ${pnpDesc || bomDesc}` : (pnpDesc || 'Placement row'),
+              designators: [r.designator || ''],
               rowIdx: r.rowIdx || idx,
             });
           }

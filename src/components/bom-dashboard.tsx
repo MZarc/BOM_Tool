@@ -1,9 +1,13 @@
-import React, { useState, useCallback, useRef, useMemo, useEffect } from 'react';
-import * as XLSX from 'xlsx';
+import React, { useState, useCallback, useRef, useMemo, useEffect, useLayoutEffect } from 'react';
 import ExcelJS from 'exceljs';
+import { invoke } from '@tauri-apps/api/core';
 import { BOMProcessor, BOMRow, ColumnMapping, ParseResult } from '@/lib/bom/bom-processor';
-import { BOMCompare, BOMDiff } from '@/lib/bom/bom-compare';
+import { BOMDiff, ComparisonResults as BOMComparisonResult } from '@/lib/bom/bom-compare';
 import { PnPRow } from '@/lib/bom/pnp-parser';
+import {
+  loadWorkbook, hydrateParseResult, hydrateRows, dehydrateRows,
+  type MergeRange, type RustBOMRow, type RustComparisonOutput,
+} from '@/lib/bridge';
 import {
   Upload, ArrowRightLeft, Database, Save, RefreshCw,
   Trash2, Columns, CheckCircle2, X, ChevronDown, ChevronRight, Undo2, Redo2,
@@ -24,10 +28,6 @@ export interface SheetPickerState {
 }
 
 // ─── Types ────────────────────────────────────────────────────────────────────
-/** Fixed row height (px). Must stay in sync with the row markup so the
- *  virtualized window math and the spacer rows line up exactly. */
-const ROW_HEIGHT = 64;
-
 type Tab = 'analyzer' | 'comparator' | 'pnp';
 type ToolId = 'normalize' | 'expand' | 'validate' | 'duplicates' | 'fix_mismatch' | 'fix_duplicate';
 
@@ -40,7 +40,7 @@ interface FileState {
   columnMapping: ColumnMapping;
   availableColumns: string[];
   filename: string;
-  merges: XLSX.Range[];
+  merges: MergeRange[];
   buffer: ArrayBuffer;
   sheetName?: string;
 }
@@ -226,9 +226,9 @@ function DoubleClickInput({
       <div
         onDoubleClick={() => setEditing(true)}
         title={title || String(value)}
-        className={`w-full h-full px-2 flex items-center justify-center select-none cursor-pointer text-center ${className}`}
+        className={`w-full min-w-0 px-1.5 py-4 select-none cursor-pointer truncate ${className}`}
       >
-        <span className="min-w-0 break-words leading-snug line-clamp-2">{String(value) || placeholder}</span>
+        {String(value) || placeholder}
       </div>
     );
   }
@@ -239,7 +239,7 @@ function DoubleClickInput({
       aria-label={ariaLabel}
       autoFocus
       title={title}
-      className={`w-full h-full bg-white/10 px-2 py-1 text-center focus:outline-none transition-all ${className}`}
+      className={`w-full min-w-0 bg-white/10 px-1.5 py-4 text-center focus:outline-none transition-all ${className}`}
       value={localVal}
       onChange={e => setLocalVal(e.target.value)}
       onBlur={() => {
@@ -291,15 +291,16 @@ function DesignatorInput({
       <div 
         onDoubleClick={() => setIsFocused(true)}
         title={value.join(', ')}
-        className={`w-full h-full flex items-center justify-center px-2 py-1 text-[11px] font-semibold font-mono group-hover:text-white rounded-lg transition-all text-center [text-shadow:0_1px_2px_rgba(0,0,0,0.5)] cursor-text overflow-hidden ${
+        className={`w-full min-w-0 px-2 py-3 text-xs font-semibold font-mono group-hover:text-white rounded-lg transition-all text-center [text-shadow:0_1px_2px_rgba(0,0,0,0.5)] cursor-text break-words leading-normal ${
           isModified ? 'bg-indigo-500/10 ring-1 ring-inset ring-indigo-500/40 shadow-[0_0_10px_rgba(129,140,248,0.2)]' : ''
         }`}
       >
-        <span className="w-full min-w-0 line-clamp-2 leading-snug break-words">
-          {value.map((d, i) => {
+        {value.length === 0 ? (
+          <span className="opacity-20">—</span>
+        ) : (
+          value.map((d, i) => {
             const clean = d.trim().toUpperCase();
             const isDup = row.duplicateDesignators?.has(clean);
-
             return (
               <span key={i}>
                 <span className={isDup ? 'text-orange-400 font-black underline underline-offset-4 decoration-orange-500/50' : 'text-white/80'}>
@@ -308,9 +309,8 @@ function DesignatorInput({
                 {i < value.length - 1 && <span className="opacity-30">, </span>}
               </span>
             );
-          })}
-          {value.length === 0 && <span className="opacity-20">—</span>}
-        </span>
+          })
+        )}
       </div>
     );
   }
@@ -323,7 +323,7 @@ function DesignatorInput({
         setIsFocused(false);
         onUpdate(local.split(',').map(s => s.trim()).filter(Boolean));
       }}
-      className="w-full h-full bg-white/10 px-2 py-1 text-[11px] font-black font-mono text-white focus:outline-none rounded-lg transition-all text-center [text-shadow:0_1px_2px_rgba(0,0,0,0.5)]"
+      className="w-full bg-white/10 px-2 py-2 text-xs font-black font-mono text-white focus:outline-none rounded-lg transition-all text-center [text-shadow:0_1px_2px_rgba(0,0,0,0.5)] font-medium"
       value={local}
       onChange={e => setLocal(e.target.value)}
       placeholder="—"
@@ -468,16 +468,75 @@ function EditableBOMGrid({
 
   // Handle Jumping and Highlighting
   const [highlightedRow, setHighlightedRow] = useState<number | null>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [measureTick, setMeasureTick] = useState(0);
+  const [gridWidth, setGridWidth] = useState(0);
+  const rowHeights = useRef<Map<string, number>>(new Map());
+
+  // Wrapped designators make rows variable-height; drop cached heights when
+  // the grid width changes (e.g. comparator switches to its 3-column layout).
+  useEffect(() => {
+    const el = tableRef.current;
+    if (!el) return;
+    let last = el.clientWidth;
+    setGridWidth(last);
+    const ro = new ResizeObserver(() => {
+      const w = el.clientWidth;
+      if (Math.abs(w - last) > 1) {
+        last = w;
+        rowHeights.current.clear();
+        setGridWidth(w);
+        setMeasureTick(t => t + 1);
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Cumulative row offsets: measured heights for rendered rows, a text-wrap
+  // estimate for off-screen rows so the scrollbar doesn't drift.
+  const rowOffsets = useMemo(() => {
+    const offsets = new Array<number>(filteredData.length + 1);
+    offsets[0] = 0;
+    const charsPerLine = Math.max(8, Math.floor((((gridWidth || 1000) - 145) * 0.365 - 16) / 6.8));
+    for (let i = 0; i < filteredData.length; i++) {
+      const row = filteredData[i];
+      let h = rowHeights.current.get(`row-${row.originalRowIdx}`);
+      if (h === undefined) {
+        const text = row.designators.join(', ');
+        const lines = Math.max(1, Math.ceil(text.length / charsPerLine));
+        h = Math.max(52, 24 + lines * 18);
+      }
+      offsets[i + 1] = offsets[i] + h;
+    }
+    return offsets;
+  }, [filteredData, gridWidth, measureTick]);
+  const rowOffsetsRef = useRef<number[]>(rowOffsets);
+  rowOffsetsRef.current = rowOffsets;
+
+  useLayoutEffect(() => {
+    const container = tableRef.current;
+    if (!container) return;
+    let changed = false;
+    container.querySelectorAll<HTMLTableRowElement>('tbody tr[id^="row-"]').forEach(tr => {
+      const h = tr.getBoundingClientRect().height;
+      if (h > 0 && Math.abs((rowHeights.current.get(tr.id) ?? 0) - h) > 0.5) {
+        rowHeights.current.set(tr.id, h);
+        changed = true;
+      }
+    });
+    if (changed) setMeasureTick(t => t + 1);
+  }, [filteredData, scrollTop, gridWidth, measureTick]);
 
   useEffect(() => {
     if (!jumpTarget || !tableRef.current) return;
 
-    const ROW_HEIGHT = 64;
     const container = tableRef.current;
     
     const targetIdx = filteredData.findIndex(r => r.originalRowIdx === jumpTarget.rowIdx);
     const idxToScroll = targetIdx !== -1 ? targetIdx : Math.max(0, jumpTarget.rowIdx - 1);
-    const targetScrollTop = Math.max(0, (idxToScroll * ROW_HEIGHT) - (container.clientHeight / 3));
+    const targetTop = rowOffsetsRef.current[idxToScroll] ?? idxToScroll * 52;
+    const targetScrollTop = Math.max(0, targetTop - (container.clientHeight / 3));
     
     // Synchronously jump DOM container and React scrollTop state together
     container.scrollTop = targetScrollTop;
@@ -498,8 +557,6 @@ function EditableBOMGrid({
       clearTimeout(timer);
     };
   }, [jumpTarget, filteredData]);
-
-  const [scrollTop, setScrollTop] = useState(0);
 
   const hasRestored = useRef(false);
   const lastReportedScroll = useRef<number>(0);
@@ -537,17 +594,36 @@ function EditableBOMGrid({
   }, [onScrollChange]);
 
   const visibleWindow = useMemo(() => {
-    if (filteredData.length <= 50) {
-      return { startIndex: 0, endIndex: filteredData.length, topPadding: 0, bottomPadding: 0 };
+    const len = filteredData.length;
+    if (len <= 50) {
+      return { startIndex: 0, endIndex: len, topPadding: 0, bottomPadding: 0 };
     }
-    const ROW_HEIGHT = 64;
-    const OVERSCAN = 25; // Generous 1250px buffer prevents scroll edge clipping
-    const startIndex = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
-    const endIndex = Math.min(filteredData.length, Math.ceil((scrollTop + 750) / ROW_HEIGHT) + OVERSCAN);
-    const topPadding = startIndex * ROW_HEIGHT;
-    const bottomPadding = (filteredData.length - endIndex) * ROW_HEIGHT;
-    return { startIndex, endIndex, topPadding, bottomPadding };
-  }, [filteredData.length, scrollTop]);
+    const offsets = rowOffsets;
+    const totalHeight = offsets[len];
+    const rowAt = (y: number) => {
+      let lo = 0, hi = len;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (offsets[mid + 1] <= y) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo;
+    };
+    const OVERSCAN = 25;
+    const startIndex = Math.max(0, rowAt(scrollTop) - OVERSCAN);
+    const endIndex = Math.min(len, rowAt(scrollTop + 750) + 1 + OVERSCAN);
+    return {
+      startIndex,
+      endIndex,
+      topPadding: offsets[startIndex],
+      bottomPadding: totalHeight - offsets[endIndex],
+    };
+  }, [filteredData.length, scrollTop, rowOffsets]);
+
+  const flexWidth = Math.max(0, (gridWidth || 1000) - 145);
+  const mpnColWidth = Math.floor(flexWidth * 0.31);
+  const descColWidth = Math.floor(flexWidth * 0.325);
+  const desigColWidth = flexWidth - mpnColWidth - descColWidth;
 
   return (
     <div className="glass-card overflow-hidden border-white/5 h-full flex flex-col shadow-2xl">
@@ -601,20 +677,20 @@ function EditableBOMGrid({
       >
         <table className="w-full table-fixed text-center border-collapse select-none">
           <colgroup>
-            <col style={{ width: '5%' }} />
-            <col style={{ width: '19%' }} />
-            <col style={{ width: '8%' }} />
-            <col style={{ width: '30%' }} />
-            <col style={{ width: '26%' }} />
-            <col style={{ width: '12%' }} />
+            <col style={{ width: '26px' }} />
+            <col style={{ width: `${mpnColWidth}px` }} />
+            <col style={{ width: '49px' }} />
+            <col style={{ width: `${descColWidth}px` }} />
+            <col style={{ width: `${desigColWidth}px` }} />
+            <col style={{ width: '70px' }} />
           </colgroup>
           <thead className="sticky top-0 z-[80] shadow-[0_4px_12px_rgba(0,0,0,0.5)]">
             <tr className="bg-[#0b101b] border-b border-white/20">
-              <th className="py-2 px-1 text-[10px] uppercase tracking-wider text-white/80 font-bold border-r border-white/10 text-center leading-tight overflow-hidden" title="Index">#</th>
+              <th className="py-3 px-0.5 text-[10px] uppercase tracking-[0.12em] text-white/80 font-bold border-r border-white/10 text-center leading-tight overflow-hidden" title="Index">#</th>
               
-              <th className="py-2 px-1 text-[10px] uppercase tracking-wider text-white/80 font-bold border-r border-white/10 text-center relative group overflow-hidden" title="Manufacturer Part Number">
-                <div className="flex items-center justify-center gap-1 flex-wrap leading-tight">
-                  MPN
+              <th className="py-3 px-0.5 text-[10px] uppercase tracking-[0.06em] text-white/80 font-bold border-r border-white/10 text-center relative group overflow-hidden" title="Manufacturer Part Number">
+                <div className="flex items-center justify-center gap-0.5 flex-nowrap leading-tight min-w-0">
+                  <span className="truncate">MPN</span>
                   <FilterDropdown 
                     column="MPN" 
                     values={columnUniqueValues.mpn} 
@@ -626,9 +702,9 @@ function EditableBOMGrid({
                 </div>
               </th>
 
-              <th className="py-2 px-1 text-[10px] uppercase tracking-wider text-white/80 font-bold border-r border-white/10 text-center relative group overflow-hidden" title="Quantity">
-                <div className="flex items-center justify-center gap-1 flex-wrap leading-tight">
-                  Qty
+              <th className="py-3 px-0.5 text-[10px] uppercase tracking-[0.06em] text-white/80 font-bold border-r border-white/10 text-center relative group overflow-hidden" title="Quantity">
+                <div className="flex items-center justify-center gap-0.5 flex-nowrap leading-tight min-w-0">
+                  <span className="truncate">Qty</span>
                   <FilterDropdown 
                     column="Qty" 
                     values={columnUniqueValues.qty} 
@@ -640,9 +716,9 @@ function EditableBOMGrid({
                 </div>
               </th>
 
-              <th className="py-2 px-1 text-[10px] uppercase tracking-wider text-white/80 font-bold border-r border-white/10 text-center relative group overflow-hidden" title="Description">
-                <div className="flex items-center justify-center gap-1 flex-wrap leading-tight">
-                  Description
+              <th className="py-3 px-0.5 text-[10px] uppercase tracking-[0.06em] text-white/80 font-bold border-r border-white/10 text-center relative group overflow-hidden" title="Description">
+                <div className="flex items-center justify-center gap-0.5 flex-nowrap leading-tight min-w-0">
+                  <span className="truncate">Description</span>
                   <FilterDropdown 
                     column="Description" 
                     values={columnUniqueValues.description} 
@@ -654,9 +730,9 @@ function EditableBOMGrid({
                 </div>
               </th>
 
-              <th className="py-2 px-1 text-[10px] uppercase tracking-wider text-white/80 font-bold border-r border-white/10 text-center relative group overflow-hidden" title="Designators / References">
-                <div className="flex items-center justify-center gap-1 flex-wrap leading-tight">
-                  Designator
+              <th className="py-3 px-0.5 text-[10px] uppercase tracking-[0.06em] text-white/80 font-bold border-r border-white/10 text-center relative group overflow-hidden" title="Designators / References">
+                <div className="flex items-center justify-center gap-0.5 flex-nowrap leading-tight min-w-0">
+                  <span className="truncate">Designator</span>
                   <FilterDropdown 
                     column="Designator" 
                     values={columnUniqueValues.designators} 
@@ -668,9 +744,9 @@ function EditableBOMGrid({
                 </div>
               </th>
 
-              <th className="py-2 px-1 text-[10px] uppercase tracking-wider text-white/80 font-bold text-center relative group overflow-hidden" title="Component Status">
-                <div className="flex items-center justify-center gap-1 flex-wrap leading-tight">
-                  Status
+              <th className="py-3 px-0.5 text-[10px] uppercase tracking-[0.06em] text-white/80 font-bold text-center relative group overflow-hidden" title="Component Status">
+                <div className="flex items-center justify-center gap-0.5 flex-nowrap leading-tight min-w-0">
+                  <span className="truncate">Status</span>
                   <FilterDropdown 
                     column="Status" 
                     values={columnUniqueValues.status} 
@@ -695,7 +771,6 @@ function EditableBOMGrid({
                 <tr
                   key={row.originalRowIdx}
                   id={`row-${row.originalRowIdx}`}
-                  style={{ height: `${ROW_HEIGHT}px` }}
                   className={`border-b border-white/20 hover:bg-white/[0.06] transition-colors group bg-black/15 ${highlight} align-middle relative hover:z-[70] ${
                     highlightedRow === row.originalRowIdx ? 'bg-primary/20 ring-2 ring-primary/50 relative z-[75]' : ''
                   }`}
@@ -707,7 +782,7 @@ function EditableBOMGrid({
                     <DoubleClickInput
                       ariaLabel={`Row ${i + 1} MPN`}
                       title={row.mpn}
-                      className={`text-[11px] font-semibold font-mono ${
+                      className={`text-xs font-semibold font-mono ${
                         row.swappedResult ? 'text-indigo-400' : 'text-white/90'
                       }`}
                       value={row.mpn}
@@ -750,7 +825,7 @@ function EditableBOMGrid({
                     />
                   </td>
                   <td className="p-0 align-middle text-center overflow-visible">
-                    <div className="flex flex-col items-center justify-center py-2 group/status relative h-full w-full">
+                    <div className="flex flex-col items-center justify-center py-4 group/status relative h-full w-full">
                       <div className={`h-3 w-3 rounded-full transition-all duration-500 shadow-glow ${badge.dot}`} />
                       
                       <div className="absolute right-[calc(100%+16px)] top-1/2 -translate-y-1/2 w-64 p-4 rounded-2xl bg-[#080c14] border border-white/20 shadow-[0_20px_50px_rgba(0,0,0,0.8)] opacity-0 group-hover/status:opacity-100 transition-all duration-300 pointer-events-none z-[110] text-left">
@@ -1191,7 +1266,7 @@ export function AboutDialog({ onClose }: { onClose: () => void }) {
             
             <h2 className="text-4xl font-black tracking-tight text-white mb-2">BOM Tool</h2>
             <div className="flex items-center justify-center gap-2">
-              <span className="px-3 py-1 rounded-full bg-white/5 border border-white/10 text-[10px] font-black uppercase tracking-widest text-white/40">Version 1.2.5</span>
+              <span className="px-3 py-1 rounded-full bg-white/5 border border-white/10 text-[10px] font-black uppercase tracking-widest text-white/40">Version 2.0.0</span>
               <span className="text-[10px] font-black text-emerald-500/60 uppercase tracking-widest">Stable Release</span>
             </div>
           </div>
@@ -1264,17 +1339,17 @@ function WindowControls() {
 // ─── Main Dashboard ───────────────────────────────────────────────────────────
 export function BOMDashboard() {
   const [activeTab, setActiveTab] = useState<Tab>('analyzer');
-  const [uiScale, setUiScale] = useState(1);
+  const uiZoomRef = useRef(1);
 
   useEffect(() => {
     function handleResize() {
-      const w = window.innerWidth;
       // Using 1440px as the 'Golden Width' where the UI looks perfect.
-      if (w < 1440) {
-        setUiScale(w / 1440);
-      } else {
-        setUiScale(1);
-      }
+      // Scale via WebView page zoom (not CSS zoom) so glyphs stay sharp.
+      const logicalWidth = window.innerWidth * uiZoomRef.current;
+      const scale = Math.min(1, logicalWidth / 1440);
+      if (Math.abs(scale - uiZoomRef.current) < 0.0005) return;
+      uiZoomRef.current = scale;
+      invoke('set_ui_scale', { scale }).catch(() => {});
     }
     window.addEventListener('resize', handleResize);
     handleResize();
@@ -1298,6 +1373,10 @@ export function BOMDashboard() {
 
   const [refPending, setRefPending] = useState<PendingMapping | null>(null);
   const [targetPending, setTargetPending] = useState<PendingMapping | null>(null);
+  // Whether the user has explicitly started a comparison. The diff itself is
+  // always derived live from the current rows, so the report panel, status
+  // dots and summary counters can never disagree.
+  const [hasCompared, setHasCompared] = useState(false);
 
   // PnP Validator state
   const [pnpFile, setPnpFile] = useState<PnPFileData<PnPRow> | null>(null);
@@ -1405,20 +1484,38 @@ export function BOMDashboard() {
 
   const analyzerActivities = useMemo(() => activities.filter(a => a.mode === 'analyzer'), [activities]);
 
-  // Whether the user has explicitly started a comparison. The diff itself is
-  // always derived live from the current rows, so the report panel, the status
-  // dots and the summary counters can never disagree.
-  const [hasCompared, setHasCompared] = useState(false);
+  // Reactive Comparison Engine (Rust backend, src-tauri/src/compare.rs).
+  // Results are guarded by input identity so a stale comparison can never
+  // render against freshly edited rows.
+  const [cmpState, setCmpState] = useState<{ ref: BOMRow[]; target: BOMRow[]; result: BOMComparisonResult } | null>(null);
+  const comparisonResult =
+    cmpState && cmpState.ref === refFile.rows && cmpState.target === targetFile.rows
+      ? cmpState.result
+      : null;
 
-  // Reactive Comparison Engine
-  const comparisonResult = useMemo(() => {
-    if (activeTab === 'comparator' && refFile.rows.length && targetFile.rows.length) {
-      return BOMCompare.compare(refFile.rows, targetFile.rows);
-    }
-    return null;
-  }, [refFile.rows, targetFile.rows, activeTab]);
-
+  // Live diff once comparison has been started; never a stale snapshot.
   const comparison = hasCompared ? (comparisonResult?.diff ?? null) : null;
+
+  useEffect(() => {
+    if (activeTab === 'comparator' && refFile.rows.length && targetFile.rows.length) {
+      let cancelled = false;
+      const ref = refFile.rows;
+      const target = targetFile.rows;
+      invoke<RustComparisonOutput>('bom_compare', { refRows: dehydrateRows(ref), targetRows: dehydrateRows(target) })
+        .then((out) => {
+          if (!cancelled) {
+            setCmpState({
+              ref,
+              target,
+              result: { source: hydrateRows(out.source), target: hydrateRows(out.target), diff: out.diff },
+            });
+          }
+        })
+        .catch((err) => console.error('Comparison failed:', err));
+      return () => { cancelled = true; };
+    }
+    setCmpState(null);
+  }, [refFile.rows, targetFile.rows, activeTab]);
 
   const handleStartComparison = () => {
     if (comparisonResult) {
@@ -1433,14 +1530,14 @@ export function BOMDashboard() {
 
   // Auto-prompt comparison when both files are loaded
   useEffect(() => {
-    if (activeTab === 'comparator' && refFile.rows.length > 0 && targetFile.rows.length > 0 && !comparison) {
+    if (activeTab === 'comparator' && refFile.rows.length > 0 && targetFile.rows.length > 0 && !hasCompared) {
       setStatusModal({
         type: 'success',
         title: 'Analysis Ready',
         message: 'Both BOM files have been successfully processed and verified. You can now proceed with the comparison.'
       });
     }
-  }, [refFile.rows.length, targetFile.rows.length, comparison, activeTab]);
+  }, [refFile.rows.length, targetFile.rows.length, hasCompared, activeTab]);
 
   // State for About dialog
   const [showAbout, setShowAbout] = useState(false);
@@ -1492,40 +1589,46 @@ export function BOMDashboard() {
   };
   // Core parse function: reads a File, shows sheet picker if multi-sheet,
   // then calls onParsed with the chosen sheet's ParseResult.
+  // Parsing runs in the Rust engine (calamine); only legacy .xls lazy-loads
+  // SheetJS for the AOA conversion (see loadWorkbook).
   const parseFile = useCallback((
     file: File,
     onParsed: (result: ParseResult, filename: string) => void
   ) => {
-    const reader = new FileReader();
-    reader.onload = (evt) => {
+    void (async () => {
       try {
-        const arrayBuffer = evt.target?.result as ArrayBuffer;
-        const wb = XLSX.read(arrayBuffer, { type: 'array' });
+        const buffer = await file.arrayBuffer();
+        const { sheetNames, parse } = await loadWorkbook(file, buffer);
 
-        const doParseSheet = (ws: XLSX.WorkSheet, sheetName: string) => {
-          const result = BOMProcessor.parseSheet(ws, XLSX.utils.sheet_to_json);
-          onParsed({ ...result, sheetName, buffer: arrayBuffer }, file.name);
+        const doParse = async (name: string) => {
+          const result = await parse(name);
+          onParsed(hydrateParseResult(result, buffer), file.name);
         };
 
-        if (wb.SheetNames.length > 1) {
+        if (sheetNames.length > 1) {
           setSheetPicker({
-            sheetNames: wb.SheetNames,
+            sheetNames,
             workbookBinary: '',
             filename: file.name,
             onSheetSelected: (name) => {
               setSheetPicker(null);
-              doParseSheet(wb.Sheets[name], name);
+              void doParse(name);
             },
           });
+        } else if (sheetNames.length === 1) {
+          await doParse(sheetNames[0]);
         } else {
-          const name = wb.SheetNames[0];
-          doParseSheet(wb.Sheets[name], name);
+          throw new Error('The workbook contains no sheets.');
         }
       } catch (err) {
         console.error('Failed to parse BOM:', err);
+        setStatusModal({
+          type: 'error',
+          title: 'Parse Failed',
+          message: err instanceof Error ? err.message : String(err),
+        });
       }
-    };
-    reader.readAsArrayBuffer(file);
+    })();
   }, []);
 
   const resetAnalyzerHistory = (file: FileState) => {
@@ -1583,22 +1686,32 @@ export function BOMDashboard() {
     });
   };
 
-  const confirmAnalyzerMapping = (m: ColumnMapping) => {
+  const confirmAnalyzerMapping = async (m: ColumnMapping) => {
     if (!analyzerPending) return;
-    const rows = BOMProcessor.parseBOMWithMapping(analyzerPending.rawData, m);
-    resetAnalyzerHistory({ 
-      rows, 
-      rawData: analyzerPending.rawData, 
-      rawAOA: analyzerPending.rawAOA,
-      headerRowIdx: analyzerPending.headerRowIdx,
-      columnMapping: m, 
-      availableColumns: analyzerPending.availableColumns, 
-      filename: analyzerPending.filename,
-      merges: analyzerPending.merges,
-      buffer: analyzerPending.buffer,
-      sheetName: analyzerPending.sheetName
-    });
-    setAnalyzerPending(null);
+    try {
+      // Bugfix: the analyzer path previously dropped headerRowIdx here (ref/target passed it)
+      const rows = hydrateRows(await invoke<RustBOMRow[]>('bom_apply_mapping', {
+        rawData: analyzerPending.rawData,
+        mapping: m,
+        headerRowIdx: analyzerPending.headerRowIdx,
+      }));
+      resetAnalyzerHistory({ 
+        rows, 
+        rawData: analyzerPending.rawData, 
+        rawAOA: analyzerPending.rawAOA,
+        headerRowIdx: analyzerPending.headerRowIdx,
+        columnMapping: m, 
+        availableColumns: analyzerPending.availableColumns, 
+        filename: analyzerPending.filename,
+        merges: analyzerPending.merges,
+        buffer: analyzerPending.buffer,
+        sheetName: analyzerPending.sheetName
+      });
+      setAnalyzerPending(null);
+    } catch (err) {
+      console.error('Mapping failed:', err);
+      setStatusModal({ type: 'error', title: 'Mapping Failed', message: err instanceof Error ? err.message : String(err) });
+    }
   };
 
   // ── Comparator Uploads ──────────────────────────────────────────────────────
@@ -1668,40 +1781,58 @@ export function BOMDashboard() {
     });
   };
 
-  const confirmRefMapping = (m: ColumnMapping) => {
+  const confirmRefMapping = async (m: ColumnMapping) => {
     if (!refPending) return;
-    const rows = BOMProcessor.parseBOMWithMapping(refPending.rawData, m, refPending.headerRowIdx);
-    resetRefHistory({ 
-      rows, 
-      rawData: refPending.rawData, 
-      rawAOA: refPending.rawAOA,
-      headerRowIdx: refPending.headerRowIdx,
-      columnMapping: m, 
-      availableColumns: refPending.availableColumns, 
-      filename: refPending.filename,
-      merges: refPending.merges,
-      buffer: refPending.buffer,
-      sheetName: refPending.sheetName
-    });
-    setRefPending(null);
+    try {
+      const rows = hydrateRows(await invoke<RustBOMRow[]>('bom_apply_mapping', {
+        rawData: refPending.rawData,
+        mapping: m,
+        headerRowIdx: refPending.headerRowIdx,
+      }));
+      resetRefHistory({ 
+        rows, 
+        rawData: refPending.rawData, 
+        rawAOA: refPending.rawAOA,
+        headerRowIdx: refPending.headerRowIdx,
+        columnMapping: m, 
+        availableColumns: refPending.availableColumns, 
+        filename: refPending.filename,
+        merges: refPending.merges,
+        buffer: refPending.buffer,
+        sheetName: refPending.sheetName
+      });
+      setRefPending(null);
+    } catch (err) {
+      console.error('Mapping failed:', err);
+      setStatusModal({ type: 'error', title: 'Mapping Failed', message: err instanceof Error ? err.message : String(err) });
+    }
   };
 
-  const confirmTargetMapping = (m: ColumnMapping) => {
+  const confirmTargetMapping = async (m: ColumnMapping) => {
     if (!targetPending) return;
-    const rows = BOMProcessor.parseBOMWithMapping(targetPending.rawData, m, targetPending.headerRowIdx);
-    resetTargetHistory({ 
-      rows, 
-      rawData: targetPending.rawData, 
-      rawAOA: targetPending.rawAOA,
-      headerRowIdx: targetPending.headerRowIdx,
-      columnMapping: m, 
-      availableColumns: targetPending.availableColumns, 
-      filename: targetPending.filename,
-      merges: targetPending.merges,
-      buffer: targetPending.buffer,
-      sheetName: targetPending.sheetName
-    });
-    setTargetPending(null);
+    try {
+      const rows = hydrateRows(await invoke<RustBOMRow[]>('bom_apply_mapping', {
+        rawData: targetPending.rawData,
+        mapping: m,
+        headerRowIdx: targetPending.headerRowIdx,
+      }));
+      resetTargetHistory({ 
+        rows, 
+        rawData: targetPending.rawData, 
+        rawAOA: targetPending.rawAOA,
+        headerRowIdx: targetPending.headerRowIdx,
+        columnMapping: m, 
+        availableColumns: targetPending.availableColumns, 
+        filename: targetPending.filename,
+        merges: targetPending.merges,
+        buffer: targetPending.buffer,
+        sheetName: targetPending.sheetName
+      });
+      setTargetPending(null);
+    } catch (err) {
+      console.error('Mapping failed:', err);
+      setStatusModal({ type: 'error', title: 'Mapping Failed', message: err instanceof Error ? err.message : String(err) });
+    }
   };
 
   // ── Row Updates ─────────────────────────────────────────────────────────────
@@ -1747,7 +1878,7 @@ export function BOMDashboard() {
     commit(type, { ...file, rows: recalculatedRows, merges: file.merges });
   };
 
-  const handleSyncFromMaster = (row: BOMRow, targetIdx: number) => {
+  const handleSyncFromMaster = (row: BOMRow, targetRowIdx: number) => {
     // Find a matching reference row by searching for ANY of the current row's designators
     const refRow = refFile.rows.find(r => 
       r.designators.some(rd => row.designators.some(td => td.trim().toUpperCase() === rd.trim().toUpperCase()))
@@ -1755,8 +1886,13 @@ export function BOMDashboard() {
 
     if (refRow) {
       const nextTarget = [...targetFile.rows];
-      nextTarget[targetIdx] = { 
-        ...nextTarget[targetIdx], 
+      // Bugfix: the caller passes an Excel row number, not an array index —
+      // indexing directly overwrote the wrong row (or left a hole in the
+      // array, crashing the grid). Resolve by originalRowIdx like updateRow.
+      const realIdx = nextTarget.findIndex(r => r.originalRowIdx === targetRowIdx);
+      if (realIdx === -1) return;
+      nextTarget[realIdx] = { 
+        ...nextTarget[realIdx], 
         mpn: refRow.mpn,
         description: refRow.description
       };
@@ -1997,7 +2133,11 @@ export function BOMDashboard() {
         if (!name) return -1;
         let found = -1;
         headerRow.eachCell({ includeEmpty: true }, (cell, colNumber) => {
-          if (String(cell.value || '').trim() === name) found = colNumber;
+          // Bugfix: headers are normalized at parse time (newlines → spaces,
+          // trimmed). Match the same normalized form, or multi-line headers
+          // silently export nothing for their column.
+          const cellValue = String(cell.value ?? '').replace(/\r?\n/g, ' ').trim();
+          if (cellValue === name) found = colNumber;
         });
         return found;
       };
@@ -2169,8 +2309,10 @@ export function BOMDashboard() {
       }
 
       // 5. Analyzer Results Sheet
-      if (activeTab === 'analyzer' && activities.length > 0) {
-        const lastActivity = activities[0];
+      // Bugfix: use the analyzer-filtered activity list — the unfiltered
+      // activities[0] could be a comparator-mode entry.
+      const lastActivity = activeTab === 'analyzer' ? analyzerActivities[0] : undefined;
+      if (lastActivity) {
         
         // Remove old analyzer report sheet if it exists
         const existing = workbook.getWorksheet('Analyzer Report');
@@ -2311,12 +2453,8 @@ export function BOMDashboard() {
     <div 
       className="bg-transparent text-white selection:bg-primary/40 overflow-hidden flex flex-col"
       style={{ 
-        zoom: uiScale,
-        // When zoom < 1, 100vh shrinks visually. We compensate by pre-expanding
-        // height and width using inverse scaling: 100/zoom. This guarantees the
-        // container always fills the full physical screen after zoom is applied.
-        height: `${100 / uiScale}vh`,
-        width: `${100 / uiScale}vw`,
+        height: '100vh',
+        width: '100vw',
         minWidth: '1440px'
       } as React.CSSProperties}
     >
@@ -2665,6 +2803,7 @@ export function BOMDashboard() {
                 hasValidated={pnpHasValidated}
                 setHasValidated={setPnpHasValidated}
                 onSearch={undefined}
+                onError={(title, message) => setStatusModal({ type: 'error', title, message })}
                 jumpTarget={activeTab === 'pnp' && jumpTarget?.source === 'pnp' ? jumpTarget : null}
                 initialScroll={pnpScroll}
                 onScrollChange={setPnpScroll}
