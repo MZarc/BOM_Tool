@@ -82,9 +82,9 @@ Get the latest Windows x64 build from the
 
 | Asset | Use it when |
 | :-- | :-- |
-| **Portable exe** (`BOM Tool_2.0.0_x64-portable.exe`) | Run straight from a folder/USB stick with no installer. |
-| **NSIS setup** (`BOM Tool_2.0.0_x64-setup.exe`) | Normal per-user install with Start Menu/uninstall entries and a WebView2 bootstrapper if missing. |
-| **MSI** (`BOM Tool_2.0.0_x64_en-US.msi`) | Managed/silent deployment through Group Policy, Intune, SCCM, etc. |
+| **Portable exe** ([BOM.Tool_2.0.0_x64-portable.exe](https://github.com/MZarc/BOM_Tool/releases/download/v2.0.0/BOM.Tool_2.0.0_x64-portable.exe)) | Run straight from a folder/USB stick with no installer. |
+| **NSIS setup** ([BOM.Tool_2.0.0_x64-setup.exe](https://github.com/MZarc/BOM_Tool/releases/download/v2.0.0/BOM.Tool_2.0.0_x64-setup.exe)) | Normal per-user install with Start Menu/uninstall entries and a WebView2 bootstrapper if missing. |
+| **MSI** ([BOM.Tool_2.0.0_x64_en-US.msi](https://github.com/MZarc/BOM_Tool/releases/download/v2.0.0/BOM.Tool_2.0.0_x64_en-US.msi)) | Managed/silent deployment through Group Policy, Intune, SCCM, etc. |
 
 > **Unsigned build:** no code-signing certificate is configured, so Windows
 > SmartScreen may warn on first launch. Choose **More info → Run anyway** if you
@@ -292,8 +292,9 @@ src-tauri/target/release/
     └── msi/BOM Tool_2.0.0_x64_en-US.msi
 ```
 
-The portable executable is `src-tauri/target/release/bom-tool.exe`; the release
-copies it as `BOM Tool_2.0.0_x64-portable.exe` alongside the setup exe and MSI.
+The portable executable is `src-tauri/target/release/bom-tool.exe`; the published
+release ships it as `BOM.Tool_2.0.0_x64-portable.exe` alongside the setup exe and
+MSI (GitHub replaces spaces in uploaded asset names with dots).
 
 ---
 
